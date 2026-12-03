@@ -14,10 +14,12 @@ def main():
         raise SystemExit('Install build dependencies: python -m pip install -r tools/requirements-build.txt')
     project = Path(__file__).resolve().parents[1]
     PyInstaller.__main__.run([
-        '--noconfirm', '--onefile', '--name', 'llmirror',
+        '--noconfirm', '--onefile', '--hide-console', 'hide-early', '--name', 'llmirror',
         '--distpath', str(project/'dist'), '--workpath', str(project/'build'),
         '--specpath', str(project), '--paths', str(project),
         '--add-data', str(project/'static')+';static',
+        '--add-data', str(project/'icon.ico')+';.',
+        '--hidden-import', 'pystray._win32',
         '--icon', str(project/'icon.ico'),
         '--version-file', str(project/'windows-version.txt'),
         str(project/'launcher.py'),

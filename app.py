@@ -28,7 +28,7 @@ from model_catalog import catalog_urls, catalog_models, provider_error
 from quality_cases import VERSION as QUALITY_VERSION
 
 CN = timezone(timedelta(hours=8))
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 ACTIVE = ("queued", "running", "cancelling")
 SCHEDULE_TICK = 15
 

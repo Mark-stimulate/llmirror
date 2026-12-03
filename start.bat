@@ -3,6 +3,10 @@ setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 if not exist "%~dp0llmirror.exe" goto source
+if "%~1"=="" (
+    start "" "%~dp0llmirror.exe"
+    exit /b
+)
 "%~dp0llmirror.exe" %*
 set "LLMIRROR_RESULT=%ERRORLEVEL%"
 if not "%LLMIRROR_RESULT%"=="0" pause

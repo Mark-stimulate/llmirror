@@ -30,6 +30,8 @@ cd llmirror
 
 Windows 可执行文件的构建步骤见 [构建说明](tools/BUILD.md)。如需管理 Windows 后台服务，可使用仓库内的 PowerShell 脚本和服务配置，另行准备 WinSW 2.12.0 并命名为 `llmirror-service.exe`，与 `llmirror.exe` 放在同一目录。
 
+运行 Windows 可执行文件后，右键任务栏通知区域的词镜图标，可以打开工作台、启动或停止服务。停止服务后，图标会保留以便重新启动。「退出词镜」会停止托盘管理的服务并关闭图标。
+
 ## 指标口径
 
 | 指标 | 含义 |
@@ -43,6 +45,8 @@ Windows 可执行文件的构建步骤见 [构建说明](tools/BUILD.md)。如�
 ## 部署与数据
 
 首次运行会生成 `server.json` 和 `data/`。升级时停止服务并保留这两项。迁移时要一同保留数据库和 `vault.key`。公网访问应通过配置妥当的 HTTPS 反向代理。
+
+安装到 Windows 的 Program Files 目录时，默认使用 `%LOCALAPPDATA%\llmirror` 保存数据。如果安装目录已有便携版数据库，则继续使用原来的数据目录。
 
 Windows 可用 `start.bat --backup` 备份，Linux 可用 `bash start.sh --backup`。排查问题时，请在 GitHub Issues 中提供版本、复现步骤和脱敏日志。
 

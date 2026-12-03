@@ -18,7 +18,7 @@
     if (!ready) fail('启动失败：' + (event.reason && event.reason.message ? event.reason.message : '请刷新后重试。'));
   });
   var script = document.createElement('script');
-  script.src = '/app.js?v=1.2.4';
+  script.src = '/app.js?v=1.2.5';
   script.charset = 'utf-8';
   script.onerror = function () { fail('主程序脚本加载失败。请按 Ctrl+F5 强制刷新，或使用新版 Edge/Chrome 浏览器。'); };
   timer = setTimeout(function () { fail('连接超过15秒。请确认启动窗口仍在运行，再点击重新加载。'); }, 15000);
