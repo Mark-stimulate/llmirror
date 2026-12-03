@@ -93,17 +93,40 @@ class Store:
                 CREATE TABLE IF NOT EXISTS daily_budget(day TEXT PRIMARY KEY,reserved INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS temporary_budget(day TEXT NOT NULL,user_id INTEGER NOT NULL,
                     reserved INTEGER NOT NULL,PRIMARY KEY(day,user_id));
+                CREATE TABLE IF NOT EXISTS endpoint_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    last_id INTEGER NOT NULL);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(endpoints)")}
             if "platform" not in columns:
                 db.execute("ALTER TABLE endpoints ADD COLUMN platform TEXT NOT NULL DEFAULT '天翼云'")
             if "schedule_scenario" not in columns:
                 db.execute("ALTER TABLE endpoints ADD COLUMN schedule_scenario TEXT NOT NULL DEFAULT 'probe'")
+            for name, definition in {
+                "revision": "INTEGER NOT NULL DEFAULT 1",
+                "schedule_skipped_at": "REAL",
+                "schedule_skip_reason": "TEXT",
+            }.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE endpoints ADD COLUMN {name} {definition}")
             job_columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
             if "private_owner_id" not in job_columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN private_owner_id INTEGER")
             if "temporary" not in job_columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0")
+            if "endpoint_revision" not in job_columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN endpoint_revision INTEGER")
+                db.execute("ALTER TABLE jobs ADD COLUMN endpoint_base_url TEXT")
+                db.execute("UPDATE jobs SET endpoint_base_url=json_extract(config,'$.endpoint_base_url')")
+            if "trigger_source" not in job_columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'manual'")
+                db.execute("UPDATE jobs SET trigger_source='schedule' WHERE owner='定时采样'")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_schedule ON jobs(trigger_source,endpoint_id,created DESC)")
+            db.execute("""
+                INSERT OR IGNORE INTO endpoint_sequence(singleton,last_id)
+                SELECT 1,MAX(0, COALESCE((SELECT MAX(id) FROM endpoints),0),
+                    COALESCE((SELECT MAX(endpoint_id) FROM jobs),0),
+                    COALESCE((SELECT MAX(endpoint_id) FROM samples),0))
+            """)
             if not db.execute("SELECT key FROM settings WHERE key='economy_sampling_v1'").fetchone():
                 db.execute("UPDATE endpoints SET schedule_scenario='probe' WHERE schedule_scenario='chat'")
                 db.execute("INSERT INTO settings(key,value) VALUES('economy_sampling_v1','true')")
@@ -167,6 +190,19 @@ class Store:
         for row in result:
             row["has_key"] = bool(row.pop("api_key"))
         return result
+
+    def insert_endpoint(self, db, *, name, base_url, model, key, tag, platform,
+                        schedule_minutes=0, schedule_scenario="probe"):
+        db.execute("UPDATE endpoint_sequence SET last_id=last_id+1 WHERE singleton=1")
+        endpoint_id = db.execute("SELECT last_id FROM endpoint_sequence WHERE singleton=1").fetchone()[0]
+        created_at = now()
+        db.execute(
+            "INSERT INTO endpoints(id,name,base_url,model,api_key,tag,created,platform,"
+            "schedule_minutes,next_run,schedule_scenario) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (endpoint_id, name, base_url, model, self.encrypt(key), tag, created_at, platform,
+             schedule_minutes, created_at + schedule_minutes * 60 if schedule_minutes else 0, schedule_scenario),
+        )
+        return endpoint_id
 
     def add_sample(self, sample):
         keys = list(sample)

@@ -30,6 +30,7 @@ from quality_cases import VERSION as QUALITY_VERSION
 CN = timezone(timedelta(hours=8))
 VERSION = "1.2.3"
 ACTIVE = ("queued", "running", "cancelling")
+SCHEDULE_TICK = 15
 
 
 class BrowserAssets(StaticFiles):
@@ -384,7 +385,8 @@ def create_app(data_dir, static_dir=None):
             "SELECT s.endpoint_id,COUNT(*) AS scheduled_today_requests,"
             "SUM(COALESCE(s.prompt_tokens,0)+COALESCE(s.output_tokens,0)) AS scheduled_today_tokens,"
             "SUM(CASE WHEN s.prompt_tokens IS NULL OR s.output_tokens IS NULL THEN 1 ELSE 0 END) AS scheduled_usage_missing "
-            "FROM samples s JOIN jobs j ON j.id=s.job_id WHERE j.owner='定时采样' AND s.created>=? "
+            "FROM samples s JOIN jobs j ON j.id=s.job_id JOIN endpoints e ON e.id=s.endpoint_id "
+            "WHERE j.trigger_source='schedule' AND j.endpoint_revision=e.revision AND s.created>=? "
             "AND s.status!='cancelled' GROUP BY s.endpoint_id", (today,))}
         return [{**endpoint, **totals.get(endpoint['id'], {'scheduled_today_requests': 0,
                 'scheduled_today_tokens': 0, 'scheduled_usage_missing': 0})} for endpoint in store.endpoints()]
@@ -392,8 +394,10 @@ def create_app(data_dir, static_dir=None):
     @app.post("/api/endpoints")
     async def add_endpoint(data: EndpointInput, request: Request):
         auth(request, admin=True, write=True)
-        eid = store.execute("INSERT INTO endpoints(name,base_url,model,api_key,tag,created,schedule_minutes,next_run,platform,schedule_scenario) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                            (data.name.strip(), data.base_url, data.model.strip(), store.encrypt(data.api_key.strip()), data.tag.strip(), now(), data.schedule_minutes, now() + data.schedule_minutes * 60, data.platform.strip() or '天翼云', data.schedule_scenario))
+        with store.connection() as db:
+            eid = store.insert_endpoint(db, name=data.name.strip(), base_url=data.base_url, model=data.model.strip(),
+                key=data.api_key.strip(), tag=data.tag.strip(), platform=data.platform.strip() or "天翼云",
+                schedule_minutes=data.schedule_minutes, schedule_scenario=data.schedule_scenario)
         return store.endpoint(eid)
 
     def resolve_source(data):
@@ -409,16 +413,16 @@ def create_app(data_dir, static_dir=None):
         return ""
 
     async def fetch_models(data, key, public_only=False):
-        if not key:
-            raise HTTPException(400, "请填写 API Key，或选择一个已保存凭证的接口后读取模型列表")
         try:
             urls = catalog_urls(data.base_url)
+            headers = {"Accept": "application/json"}
+            if key:
+                headers["Authorization"] = "Bearer " + key
             async with asyncio.timeout(35):
                 async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10), follow_redirects=False, trust_env=False,
                         transport=public_transport() if public_only else None) as client:
                     for index, url in enumerate(urls):
-                        response = await client.get(url, headers={"Authorization": "Bearer " + key,
-                            "Accept": "application/json", "Content-Type": "application/json"})
+                        response = await client.get(url, headers=headers)
                         # Only a missing route permits another path, always on the same origin.
                         if response.status_code in (404, 405) and index + 1 < len(urls):
                             continue
@@ -486,8 +490,8 @@ def create_app(data_dir, static_dir=None):
                 if model in known:
                     skipped.append(model)
                     continue
-                db.execute("INSERT INTO endpoints(name,base_url,model,api_key,tag,created,schedule_minutes,next_run,platform) VALUES(?,?,?,?,?,?,0,0,?)",
-                           (model[:60], data.base_url, model, store.encrypt(key), data.tag.strip(), now(), data.platform.strip() or '天翼云'))
+                store.insert_endpoint(db, name=model[:60], base_url=data.base_url, model=model, key=key,
+                                      tag=data.tag.strip(), platform=data.platform.strip() or "天翼云")
                 created.append(model)
                 known.add(model)
         return {"created": created, "skipped": skipped}
@@ -500,9 +504,19 @@ def create_app(data_dir, static_dir=None):
             raise HTTPException(400, "接口不存在")
         if store.one("SELECT id FROM jobs WHERE endpoint_id=? AND status IN ('queued','running','cancelling')", (eid,)):
             raise HTTPException(409, "请先等待或停止该接口的运行任务")
-        key = store.encrypt(data.api_key.strip()) if data.api_key.strip() else row["api_key"]
-        store.execute("UPDATE endpoints SET name=?,base_url=?,model=?,api_key=?,tag=?,schedule_minutes=?,next_run=?,platform=?,schedule_scenario=? WHERE id=?",
-                      (data.name.strip(), data.base_url, data.model.strip(), key, data.tag.strip(), data.schedule_minutes, now() + data.schedule_minutes * 60, data.platform.strip() or '天翼云', data.schedule_scenario, eid))
+        new_key = data.api_key.strip()
+        key_changed = bool(new_key and new_key != store.decrypt(row["api_key"]))
+        key = store.encrypt(new_key) if key_changed else row["api_key"]
+        model = data.model.strip()
+        revised = key_changed or model != row["model"] or completion_url(data.base_url) != completion_url(row["base_url"])
+        rescheduled = revised or data.schedule_minutes != row["schedule_minutes"] or data.schedule_scenario != row["schedule_scenario"]
+        next_run = now() + data.schedule_minutes * 60 if data.schedule_minutes else 0
+        store.execute("UPDATE endpoints SET name=?,base_url=?,model=?,api_key=?,tag=?,schedule_minutes=?,next_run=?,"
+                      "platform=?,schedule_scenario=?,revision=?,schedule_skipped_at=?,schedule_skip_reason=? WHERE id=?",
+                      (data.name.strip(), data.base_url, model, key, data.tag.strip(), data.schedule_minutes,
+                       next_run if rescheduled else row["next_run"], data.platform.strip() or "天翼云", data.schedule_scenario,
+                       row["revision"] + int(revised), None if rescheduled else row["schedule_skipped_at"],
+                       None if rescheduled else row["schedule_skip_reason"], eid))
         return store.endpoint(eid)
 
     def remove_endpoints(db, ids):
@@ -614,7 +628,7 @@ def create_app(data_dir, static_dir=None):
             children.pop(jid, None)
             cancelled.discard(jid)
 
-    def start_job(data, owner, temporary=None, user=None, temporary_key=None):
+    def start_job(data, owner, temporary=None, user=None, temporary_key=None, trigger_source="manual"):
         endpoint = temporary or store.endpoint(data.endpoint_id, secret=True)
         if not endpoint:
             raise HTTPException(404, "接口不存在")
@@ -646,10 +660,13 @@ def create_app(data_dir, static_dir=None):
         if data.suite != "quality" and data.profile != "custom" and not data.prompt and not data.extra.get("messages"):
             cfg["prompt_version"] = "scenarios-v3"
         jid = secrets.token_hex(8)
-        store.execute("INSERT INTO jobs(id,endpoint_id,endpoint_name,model,demo,suite,profile,status,planned,created,node,config,owner) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (jid, endpoint["id"], endpoint["name"], endpoint["model"], 0, data.suite, cfg["profile"], "queued", planned, now(), store.settings()["node_name"], json.dumps(cfg, ensure_ascii=False), owner))
-        if temporary:
-            store.execute("UPDATE jobs SET private_owner_id=?,temporary=1 WHERE id=?", (user["id"], jid))
+        store.execute("INSERT INTO jobs(id,endpoint_id,endpoint_name,model,demo,suite,profile,status,planned,created,node,"
+                      "config,owner,endpoint_revision,endpoint_base_url,trigger_source,private_owner_id,temporary) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (jid, endpoint["id"], endpoint["name"], endpoint["model"], 0, data.suite, cfg["profile"],
+                       "queued", planned, now(), store.settings()["node_name"], json.dumps(cfg, ensure_ascii=False),
+                       owner, endpoint.get("revision"), completion_url(endpoint["base_url"]), trigger_source,
+                       user["id"] if temporary else None, int(bool(temporary))))
         running[jid] = asyncio.create_task(execute_job(jid, endpoint, cfg,
             temporary_key=temporary_key, public_only=bool(temporary and user["role"] != "admin")))
         def settled(task):
@@ -744,35 +761,57 @@ def create_app(data_dir, static_dir=None):
             result["jobs"].append(job["id"])
         return result
 
+    def is_current_endpoint(row, endpoint):
+        if row["endpoint_revision"] is not None:
+            return row["endpoint_revision"] == endpoint["revision"]
+        # Legacy non-probe jobs did not capture the effective endpoint URL.
+        return (endpoint["revision"] == 1 and row["job_created"] >= endpoint["created"]
+                and row["job_model"] == endpoint["model"]
+                and row["job_base"] == completion_url(endpoint["base_url"]))
+
     @app.get("/api/inspections")
-    async def inspections(request: Request, hours: int = 6, endpoint_id: int = 0):
+    async def inspections(request: Request, hours: int = 6, endpoint_id: int = 0, scenario: str = "probe"):
         user = auth(request)
+        scenario = scenario if scenario in ("probe", "chat", "knowledge", "workflow") else "probe"
         hours = hours if hours in (6, 24, 168, 720, 2160, 8760) else 6
         end = now()
         begin = end - hours * 3600
         endpoints = store.endpoints()
-        known = {e["id"]: e for e in endpoints}
-        rows = store.rows("SELECT s.id,s.job_id,s.endpoint_id,s.created,s.status,s.ttft_ms,s.answer_ms,s.e2e_ms,s.output_tokens,s.prompt_tokens,s.cached_tokens,s.quality_pass,j.model AS job_model,json_extract(j.config,'$.endpoint_base_url') AS job_base "
+        known = {e["id"]: e for e in endpoints if not endpoint_id or e["id"] == endpoint_id}
+        condition = ("json_extract(j.config,'$.probe_version')='inspection-v2'" if scenario == "probe"
+                     else "j.trigger_source='schedule' AND json_extract(j.config,'$.scenario')=?")
+        args = [begin - hours * 3600, user["id"]] + ([] if scenario == "probe" else [scenario])
+        rows = store.rows("SELECT s.id,s.job_id,s.endpoint_id,s.created,s.status,s.ttft_ms,s.answer_ms,s.e2e_ms,"
+                          "s.output_tokens,s.prompt_tokens,s.cached_tokens,s.quality_pass,j.model AS job_model,"
+                          "j.endpoint_base_url AS job_base,j.endpoint_revision,j.created AS job_created "
                           "FROM samples s JOIN jobs j ON j.id=s.job_id WHERE s.demo=0 AND s.created>=? "
-                          "AND json_extract(j.config,'$.probe_version')='inspection-v2' AND (j.private_owner_id IS NULL OR j.private_owner_id=?)", (begin - hours * 3600, user["id"]))
-        rows = [r for r in rows if r['endpoint_id'] in known and r['job_model'] == known[r['endpoint_id']]['model']
-                and r['job_base'] == completion_url(known[r['endpoint_id']]['base_url'])
-                and (not endpoint_id or r['endpoint_id'] == endpoint_id)]
+                          "AND (j.private_owner_id IS NULL OR j.private_owner_id=?) AND " + condition, args)
+        rows = [r for r in rows if r["endpoint_id"] in known and is_current_endpoint(r, known[r["endpoint_id"]])]
         current = [r for r in rows if r['created'] >= begin]
         previous = [r for r in rows if r['created'] < begin]
         summary = inspection_summary(current)
         summary['previous'] = inspection_summary(previous)
+        scheduled = store.rows("""
+            SELECT e.id AS endpoint_id,j.id AS job_id,j.created,j.status,
+                (SELECT s.status FROM samples s WHERE s.job_id=j.id ORDER BY s.id DESC LIMIT 1) AS sample_status
+            FROM endpoints e JOIN jobs j ON j.id=(
+                SELECT id FROM jobs WHERE endpoint_id=e.id AND trigger_source='schedule'
+                AND endpoint_revision=e.revision ORDER BY created DESC LIMIT 1)
+        """)
+        schedules = {j["endpoint_id"]: j for j in scheduled}
+        groups = defaultdict(list)
+        for row in current:
+            groups[row["endpoint_id"]].append(row)
         table = []
-        for endpoint in endpoints:
-            if endpoint_id and endpoint['id'] != endpoint_id:
-                continue
-            group = [r for r in current if r['endpoint_id'] == endpoint['id']]
+        for endpoint in known.values():
+            group = groups[endpoint["id"]]
             latest = max(group, key=lambda r:r['created']) if group else None
             interval = endpoint['schedule_minutes'] * 60
             table.append({**endpoint, **inspection_summary(group),
                           'last_seen': latest['created'] if latest else None,
                           'last_status': latest['status'] if latest else 'unknown',
-                          'last_job': latest['job_id'] if latest else None,
+                           'last_job': latest['job_id'] if latest else None,
+                           'last_schedule': schedules.get(endpoint["id"]),
                           'stale': bool(latest and end-latest['created'] > max(3600, interval*2))})
         count = {720:30, 2160:90, 8760:52}.get(hours,24)
         width = hours*3600/count
@@ -783,11 +822,11 @@ def create_app(data_dir, static_dir=None):
             buckets.append({'time':t, **inspection_summary(group)})
         budget = store.one("SELECT reserved FROM daily_budget WHERE day=?", (day_key(),))
         return {'summary':summary, 'endpoints':table, 'buckets':buckets, 'bucket_width':width,
-                'server_time':end, 'hours':hours, 'settings':store.settings(),
+                'server_time':end, 'hours':hours, 'scenario':scenario, 'settings':store.settings(),
                 'budget_used':budget['reserved'] if budget else 0}
 
     @app.get("/api/dashboard")
-    async def dashboard(request: Request, hours: int = 24, endpoint_id: int = 0, profile: str = "all", suite: str = "all", scenario: str = "all"):
+    async def dashboard(request: Request, hours: int = 24, endpoint_id: int = 0, profile: str = "all", suite: str = "all", scenario: str = "all", history: bool = False):
         user = auth(request)
         hours = hours if hours in (6, 24, 168, 720, 2160, 8760) else 24
         end = now()
@@ -806,26 +845,38 @@ def create_app(data_dir, static_dir=None):
         if scenario in SCENARIOS:
             cond += " AND json_extract(j.config,'$.scenario')=?"
             args.append(scenario)
-        rows = store.rows("SELECT s.id,s.job_id,s.endpoint_id,s.demo,s.created,s.status,s.ttft_ms,s.tps,s.e2e_ms,s.prompt_tokens,s.output_tokens,s.cached_tokens,s.quality_pass,j.node,j.endpoint_name,j.model,j.suite,j.profile,j.temporary FROM samples s JOIN jobs j ON s.job_id=j.id WHERE " + cond, args)
+        rows = store.rows("SELECT s.id,s.job_id,s.endpoint_id,s.demo,s.created,s.status,s.ttft_ms,s.tps,s.e2e_ms,"
+                          "s.prompt_tokens,s.output_tokens,s.cached_tokens,s.quality_pass,j.node,j.endpoint_name,"
+                          "j.model,j.model AS job_model,j.endpoint_base_url AS job_base,j.created AS job_created,"
+                          "j.endpoint_revision,j.suite,j.profile,j.temporary FROM samples s JOIN jobs j ON j.id=s.job_id WHERE " + cond, args)
+        endpoints = {e["id"]: e for e in store.endpoints() if not endpoint_id or endpoint_id == e["id"]}
+        if endpoint_id in endpoints and not history:
+            rows = [r for r in rows if is_current_endpoint(r, endpoints[endpoint_id])]
         current = [r for r in rows if r["created"] >= begin]
         previous = [r for r in rows if r["created"] < begin]
         summary = summarize(current)
         summary["previous"] = summarize(previous)
+        active_groups = defaultdict(list)
+        historical_groups = defaultdict(list)
+        for row in current:
+            eid = row["endpoint_id"]
+            endpoint = endpoints.get(eid)
+            if endpoint and is_current_endpoint(row, endpoint):
+                active_groups[eid].append(row)
+            else:
+                historical_groups[(eid, row["endpoint_revision"], row["endpoint_name"], row["model"], row["job_base"])].append(row)
         table = []
-        for endpoint in store.endpoints():
-            if endpoint_id and endpoint["id"] != endpoint_id:
-                continue
-            group = [r for r in current if r["endpoint_id"] == endpoint["id"]]
-            aggregate = summarize(group)
+        for eid, endpoint in endpoints.items():
+            group = active_groups[eid]
             latest = max(group, key=lambda r: r["created"]) if group else None
-            table.append({**endpoint, **aggregate, "last_seen": latest["created"] if latest else None,
+            table.append({**endpoint, **summarize(group), "last_seen": latest["created"] if latest else None,
                           "last_status": latest["status"] if latest else "unknown"})
-        # Keep deleted endpoints visible in historical reports.
-        known = {e["id"] for e in table}
-        for eid in {r["endpoint_id"] for r in current} - known:
-            group = [r for r in current if r["endpoint_id"] == eid]
+        for (eid, revision, name, model, _), group in historical_groups.items():
             latest = max(group, key=lambda r: r["created"])
-            table.append({"id": eid, "name": latest["endpoint_name"] + (" · 临时接口" if latest.get("temporary") else "（已删除）"), "temporary": latest.get("temporary", 0), "model": latest["model"], "tag": "", "demo": latest["demo"], "last_seen": latest["created"], "last_status": latest["status"], **summarize(group)})
+            label = "临时接口" if latest["temporary"] else f"历史配置 v{revision}" if revision else "历史记录 · 配置未确认"
+            table.append({"id": eid, "name": f"{name}（{label}）", "historical": True, "temporary": latest["temporary"],
+                          "model": model, "tag": "", "demo": latest["demo"], "last_seen": latest["created"],
+                          "last_status": latest["status"], **summarize(group)})
         buckets = []
         bucket_count = {720: 30, 2160: 90, 8760: 52}.get(hours, 24)
         width = hours * 3600 / bucket_count
@@ -925,7 +976,7 @@ def create_app(data_dir, static_dir=None):
     async def scheduler():
         last_cleanup = 0
         while True:
-            await asyncio.sleep(15)
+            await asyncio.sleep(SCHEDULE_TICK)
             if now() - last_cleanup > 3600:
                 store.cleanup()
                 last_cleanup = now()
@@ -934,10 +985,13 @@ def create_app(data_dir, static_dir=None):
                     continue
                 store.execute("UPDATE endpoints SET next_run=? WHERE id=?", (now() + endpoint["schedule_minutes"] * 60, endpoint["id"]))
                 try:
-                    start_job(RunInput(endpoint_id=endpoint["id"], count=1, scenario=endpoint["schedule_scenario"]), "定时采样")
-                except HTTPException:
+                    start_job(RunInput(endpoint_id=endpoint["id"], count=1, scenario=endpoint["schedule_scenario"]),
+                              "定时采样", trigger_source="schedule")
+                    store.execute("UPDATE endpoints SET schedule_skipped_at=NULL,schedule_skip_reason=NULL WHERE id=?", (endpoint["id"],))
+                except HTTPException as exc:
                     # A skipped schedule is never retried in a tight loop and never bypasses budget.
-                    pass
+                    store.execute("UPDATE endpoints SET schedule_skipped_at=?,schedule_skip_reason=? WHERE id=?",
+                                  (now(), exc.detail, endpoint["id"]))
 
     static_dir = Path(static_dir or Path(__file__).parent / "static")
     app.mount("/", BrowserAssets(directory=str(static_dir), html=True), name="static")

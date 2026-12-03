@@ -211,8 +211,10 @@ async def measured_request(endpoint, key, cfg, prompt, case=None, client=None):
     started = time.perf_counter()
     try:
         async with asyncio.timeout(cfg["timeout"]):
-            async with client.stream("POST", completion_url(endpoint["base_url"]),
-                                     headers={"Authorization": "Bearer " + key, "Accept": "text/event-stream"}, json=body) as response:
+            headers = {"Accept": "text/event-stream"}
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            async with client.stream("POST", completion_url(endpoint["base_url"]), headers=headers, json=body) as response:
                 sample["http_status"] = response.status_code
                 if response.status_code != 200:
                     parts = bytearray()
