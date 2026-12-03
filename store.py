@@ -120,6 +120,8 @@ class Store:
             if "trigger_source" not in job_columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'manual'")
                 db.execute("UPDATE jobs SET trigger_source='schedule' WHERE owner='定时采样'")
+            if "content_owner_id" not in job_columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN content_owner_id INTEGER")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_schedule ON jobs(trigger_source,endpoint_id,created DESC)")
             db.execute("""
                 INSERT OR IGNORE INTO endpoint_sequence(singleton,last_id)
@@ -214,12 +216,15 @@ class Store:
     def reserve(self, day, amount, limit):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("INSERT OR IGNORE INTO daily_budget VALUES(?,0)", (day,))
-            used = db.execute("SELECT reserved FROM daily_budget WHERE day=?", (day,)).fetchone()[0]
-            if used + amount > limit:
-                return False
-            db.execute("UPDATE daily_budget SET reserved=reserved+? WHERE day=?", (amount, day))
-            return True
+            return self.reserve_requests(db, day, amount, limit)
+
+    def reserve_requests(self, db, day, amount, limit):
+        db.execute("INSERT OR IGNORE INTO daily_budget VALUES(?,0)", (day,))
+        used = db.execute("SELECT reserved FROM daily_budget WHERE day=?", (day,)).fetchone()[0]
+        if used + amount > limit:
+            return False
+        db.execute("UPDATE daily_budget SET reserved=reserved+? WHERE day=?", (amount, day))
+        return True
 
     def backup(self):
         stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
@@ -231,18 +236,16 @@ class Store:
         shutil.copy2(self.root / "vault.key", folder / "vault.key")
         return folder
 
-    def reserve_temporary(self, day, amount, limit, user_id, member_limit):
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            global_row = db.execute("SELECT reserved FROM daily_budget WHERE day=?", (day,)).fetchone()
-            member_row = db.execute("SELECT reserved FROM temporary_budget WHERE day=? AND user_id=?", (day, user_id)).fetchone()
-            if (member_row[0] if member_row else 0) + amount > member_limit:
-                return "member"
-            if (global_row[0] if global_row else 0) + amount > limit:
-                return "global"
-            db.execute("INSERT INTO daily_budget VALUES(?,?) ON CONFLICT(day) DO UPDATE SET reserved=reserved+excluded.reserved", (day, amount))
-            db.execute("INSERT INTO temporary_budget VALUES(?,?,?) ON CONFLICT(day,user_id) DO UPDATE SET reserved=reserved+excluded.reserved", (day, user_id, amount))
-            return None
+    def reserve_temporary(self, db, day, amount, limit, user_id, member_limit):
+        global_row = db.execute("SELECT reserved FROM daily_budget WHERE day=?", (day,)).fetchone()
+        member_row = db.execute("SELECT reserved FROM temporary_budget WHERE day=? AND user_id=?", (day, user_id)).fetchone()
+        if (member_row[0] if member_row else 0) + amount > member_limit:
+            return "member"
+        if (global_row[0] if global_row else 0) + amount > limit:
+            return "global"
+        db.execute("INSERT INTO daily_budget VALUES(?,?) ON CONFLICT(day) DO UPDATE SET reserved=reserved+excluded.reserved", (day, amount))
+        db.execute("INSERT INTO temporary_budget VALUES(?,?,?) ON CONFLICT(day,user_id) DO UPDATE SET reserved=reserved+excluded.reserved", (day, user_id, amount))
+        return None
 
     def recover(self):
         self.execute("UPDATE jobs SET status='interrupted',ended=? WHERE status IN ('queued','running','cancelling')", (now(),))

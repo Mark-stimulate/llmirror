@@ -124,7 +124,7 @@ def main():
     if not (assets / "index.html").is_file():
         assets = bundle_dir() / "static"
     app = create_app(data_dir, assets)
-    print("\n  词镜 llmirror · API 实测看板 v1.2.3\n")
+    print("\n  词镜 llmirror · API 实测看板 v1.2.4\n")
     print("  本机访问：", url)
     if host == "0.0.0.0":
         try:

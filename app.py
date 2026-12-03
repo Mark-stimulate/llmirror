@@ -28,7 +28,7 @@ from model_catalog import catalog_urls, catalog_models, provider_error
 from quality_cases import VERSION as QUALITY_VERSION
 
 CN = timezone(timedelta(hours=8))
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 ACTIVE = ("queued", "running", "cancelling")
 SCHEDULE_TICK = 15
 
@@ -106,6 +106,10 @@ class BatchModelsInput(ModelSourceInput):
         return result
 
 
+class EndpointCheckInput(ModelSourceInput):
+    model: str = Field(min_length=1, max_length=120)
+
+
 class EndpointDeleteInput(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=2000)
 
@@ -145,6 +149,7 @@ class RunInput(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2)
     prompt: str = Field(default="", max_length=40000)
     extra: dict = Field(default_factory=dict)
+    share_content: bool = True
 
     @field_validator("extra")
     @classmethod
@@ -250,6 +255,16 @@ def create_app(data_dir, static_dir=None):
         if not job or not visible(job, user):
             raise HTTPException(404, "任务不存在")
         return job
+
+    def public_job(job, user):
+        content_visible = job["content_owner_id"] in (None, user["id"])
+        result = {**job, "content_visible": content_visible}
+        result.pop("content_owner_id")
+        if not content_visible:
+            config = json.loads(job["config"])
+            result["config"] = json.dumps({key: config.get(key) for key in (
+                "scenario", "scenario_label", "concurrency", "max_tokens", "timeout", "temperature", "quality_version")})
+        return result
 
     @app.middleware("http")
     async def guard(request, call_next):
@@ -449,6 +464,40 @@ def create_app(data_dir, static_dir=None):
         auth(request, admin=True, write=True)
         return await fetch_models(data, resolve_source(data))
 
+    @app.post("/api/endpoints/check")
+    async def check_endpoint(data: EndpointCheckInput, request: Request):
+        nonlocal active_requests
+        auth(request, admin=True, write=True)
+        model = data.model.strip()
+        if not model:
+            raise HTTPException(400, "请填写模型 ID")
+        key = resolve_source(data)
+        try:
+            await asyncio.wait_for(acquire_slot("endpoint-check"), timeout=3)
+        except TimeoutError:
+            raise HTTPException(429, "测试节点正忙，请稍后验证连接")
+        try:
+            if not store.reserve(day_key(), 1, store.settings()["daily_request_limit"]):
+                raise HTTPException(429, "已达到今日请求预算")
+            sample = await measured_request({"base_url": data.base_url, "model": model}, key,
+                {"timeout": 15, "max_tokens": 64}, "请简短回复：连接正常。", None, None)
+        finally:
+            async with global_lock:
+                active_requests -= 1
+        code = sample.get("http_status")
+        reachable = code is not None
+        ok = sample["status"] in ("ok", "truncated")
+        if code in (401, 403):
+            status = "auth"
+        elif code == 404:
+            status = "model"
+        elif not reachable:
+            status = "network"
+        else:
+            status = "ready" if ok else "response"
+        return {"ok": ok, "status": status, "http_status": code, "streaming": sample.get("ttft_ms") is not None,
+                "ttft_ms": sample.get("ttft_ms"), "detail": sample.get("error")}
+
     @app.post("/api/temporary/discover")
     async def temporary_models(data: ModelSourceInput, request: Request):
         user = auth(request, write=True)
@@ -628,66 +677,114 @@ def create_app(data_dir, static_dir=None):
             children.pop(jid, None)
             cancelled.discard(jid)
 
-    def start_job(data, owner, temporary=None, user=None, temporary_key=None, trigger_source="manual"):
+    def planned_requests(data):
+        if data.suite == "quality":
+            if data.count > 5:
+                raise HTTPException(400, "质量回归每题最多重复5次")
+            if data.extra.get("messages"):
+                raise HTTPException(400, "质量回归使用固定题库，不能覆盖 messages")
+        if data.suite == "custom" and not data.prompt.strip() and not data.extra.get("messages"):
+            raise HTTPException(400, "客户案例需要填写提示词或 messages")
+        return data.count * (len(CASES) if data.suite == "quality" else 1)
+
+    def launch_job(jid, endpoint, cfg, temporary_key, public_only):
+        task = asyncio.create_task(execute_job(jid, endpoint, cfg, temporary_key=temporary_key, public_only=public_only))
+        running[jid] = task
+
+        def settled(task):
+            # Cancellation can arrive before the task enters its try/finally block.
+            if jid in running:
+                store.execute("UPDATE jobs SET status=?,ended=? WHERE id=?",
+                              ("cancelled" if jid in cancelled else "interrupted", now(), jid))
+                running.pop(jid, None)
+                children.pop(jid, None)
+                cancelled.discard(jid)
+
+        task.add_done_callback(settled)
+
+    def start_job(data, owner, temporary=None, user=None, temporary_key=None, trigger_source="manual",
+                  saved_config=None):
         endpoint = temporary or store.endpoint(data.endpoint_id, secret=True)
         if not endpoint:
             raise HTTPException(404, "接口不存在")
         if len(running) >= 20:
             raise HTTPException(429, "运行任务已达20个，请等待完成")
-        if data.suite == "quality":
-            if data.count > 5:
-                raise HTTPException(400, "质量回归每题最多重复5次")
-            if data.extra.get("messages"):
-                raise HTTPException(400, "质量回归使用固定题库，不能覆盖messages")
-        planned = data.count * (len(CASES) if data.suite == "quality" else 1)
+        planned = planned_requests(data)
         limits = store.settings()
-        if temporary:
-            refusal = store.reserve_temporary(day_key(), planned, limits["daily_request_limit"],
-                                              user["id"], limits["temporary_daily_request_limit"])
-            if refusal:
-                raise HTTPException(429, "已达到本人今日临时接口请求上限" if refusal == "member" else "已达到今日全局请求预算")
-        elif not store.reserve(day_key(), planned, limits["daily_request_limit"]):
-            raise HTTPException(429, "已达到今日真实请求预算；请减少测试次数或联系管理员调整")
-        cfg = apply_scenario(data.model_dump(exclude={"temporary_endpoint"}))
-        if temporary:
-            cfg.update(temporary=True, endpoint_id=endpoint["id"])
-        if cfg["scenario"] == "probe":
-            sequence = store.one("SELECT COUNT(*) AS n FROM jobs WHERE endpoint_id=? AND json_extract(config,'$.scenario')='probe'", (endpoint["id"],))["n"]
-            cfg.update(probe_version="inspection-v2", probe_index=sequence,
-                       endpoint_base_url=completion_url(endpoint["base_url"]))
-        if data.suite == "quality":
-            cfg.update(quality_version=QUALITY_VERSION, quality_case_count=len(CASES), output_limit_policy="provider_default")
-        if data.suite != "quality" and data.profile != "custom" and not data.prompt and not data.extra.get("messages"):
-            cfg["prompt_version"] = "scenarios-v3"
-        jid = secrets.token_hex(8)
-        store.execute("INSERT INTO jobs(id,endpoint_id,endpoint_name,model,demo,suite,profile,status,planned,created,node,"
-                      "config,owner,endpoint_revision,endpoint_base_url,trigger_source,private_owner_id,temporary) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (jid, endpoint["id"], endpoint["name"], endpoint["model"], 0, data.suite, cfg["profile"],
-                       "queued", planned, now(), store.settings()["node_name"], json.dumps(cfg, ensure_ascii=False),
-                       owner, endpoint.get("revision"), completion_url(endpoint["base_url"]), trigger_source,
-                       user["id"] if temporary else None, int(bool(temporary))))
-        running[jid] = asyncio.create_task(execute_job(jid, endpoint, cfg,
-            temporary_key=temporary_key, public_only=bool(temporary and user["role"] != "admin")))
-        def settled(task):
-            # Cancellation can arrive before the task enters its try/finally block.
-            if jid in running:
-                store.execute("UPDATE jobs SET status=?,ended=? WHERE id=?", ("cancelled" if jid in cancelled else "interrupted", now(), jid))
-                running.pop(jid, None)
-                children.pop(jid, None)
-                cancelled.discard(jid)
-        running[jid].add_done_callback(settled)
+        created = now()
+        with store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if temporary:
+                refusal = store.reserve_temporary(db, day_key(), planned, limits["daily_request_limit"],
+                                                  user["id"], limits["temporary_daily_request_limit"])
+                if refusal:
+                    raise HTTPException(429, "已达到本人今日临时接口请求上限" if refusal == "member" else "已达到今日全局请求预算")
+            elif not store.reserve_requests(db, day_key(), planned, limits["daily_request_limit"]):
+                raise HTTPException(429, "已达到今日真实请求预算；请减少测试次数或联系管理员调整")
+            cfg = dict(saved_config) if saved_config is not None else apply_scenario(
+                data.model_dump(exclude={"temporary_endpoint"}))
+            cfg["endpoint_id"] = endpoint["id"]
+            if temporary:
+                cfg["temporary"] = True
+            if saved_config is None and cfg["scenario"] == "probe":
+                sequence = db.execute(
+                    "SELECT COUNT(*) FROM jobs WHERE endpoint_id=? AND json_extract(config,'$.scenario')='probe'",
+                    (endpoint["id"],)).fetchone()[0]
+                cfg.update(probe_version="inspection-v2", probe_index=sequence,
+                           endpoint_base_url=completion_url(endpoint["base_url"]))
+            if saved_config is None and data.suite == "quality":
+                cfg.update(quality_version=QUALITY_VERSION, quality_case_count=len(CASES), output_limit_policy="provider_default")
+            if saved_config is None and data.suite != "quality" and data.profile != "custom" and not data.prompt and not data.extra.get("messages"):
+                cfg["prompt_version"] = "scenarios-v3"
+            jid = secrets.token_hex(8)
+            db.execute("INSERT INTO jobs(id,endpoint_id,endpoint_name,model,demo,suite,profile,status,planned,created,node,"
+                       "config,owner,endpoint_revision,endpoint_base_url,trigger_source,private_owner_id,temporary,content_owner_id) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (jid, endpoint["id"], endpoint["name"], endpoint["model"], 0, data.suite, cfg["profile"],
+                        "queued", planned, created, limits["node_name"], json.dumps(cfg, ensure_ascii=False),
+                        owner, endpoint.get("revision"), completion_url(endpoint["base_url"]), trigger_source,
+                        user["id"] if temporary else None, int(bool(temporary)),
+                        user["id"] if user and not data.share_content else None))
+        launch_job(jid, endpoint, cfg, temporary_key, bool(temporary and user["role"] != "admin"))
         return store.one("SELECT * FROM jobs WHERE id=?", (jid,))
 
     @app.post("/api/jobs")
     async def create_job(data: RunInput, request: Request):
         user = auth(request, write=True)
-        return start_job(data, user["username"])
+        return start_job(data, user["username"], user=user)
 
     @app.get("/api/jobs")
     async def jobs(request: Request, limit: int = 50):
         user = auth(request)
-        return store.rows("SELECT * FROM jobs WHERE demo=0 AND (private_owner_id IS NULL OR private_owner_id=?) ORDER BY created DESC LIMIT ?", (user["id"], max(1, min(limit, 200))))
+        rows = store.rows("SELECT * FROM jobs WHERE demo=0 AND (private_owner_id IS NULL OR private_owner_id=?) ORDER BY created DESC LIMIT ?", (user["id"], max(1, min(limit, 200))))
+        return [public_job(job, user) for job in rows]
+
+    @app.get("/api/job-history")
+    async def job_history(request: Request, page: int = 1, q: str = "", status: str = "", suite: str = "",
+                          limit: int = 25):
+        user = auth(request)
+        page = max(1, min(page, 100000))
+        limit = max(1, min(limit, 100))
+        filters = ["demo=0", "(private_owner_id IS NULL OR private_owner_id=?)"]
+        args = [user["id"]]
+        if term := q.strip()[:100]:
+            filters.append("instr(lower(endpoint_name || ' ' || model || ' ' || owner || ' ' || id),lower(?)) > 0")
+            args.append(term)
+        if status:
+            filters.append("status=?")
+            args.append(status)
+        if suite:
+            filters.append("suite=?")
+            args.append(suite)
+        where = " WHERE " + " AND ".join(filters)
+        with store.connection() as db:
+            db.execute("BEGIN")
+            total = db.execute("SELECT COUNT(*) FROM jobs" + where, args).fetchone()[0]
+            page = min(page, max(1, (total + limit - 1) // limit))
+            rows = db.execute("SELECT id,endpoint_name,model,suite,profile,status,completed,planned,owner,node,created,temporary "
+                              "FROM jobs" + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
+                              (*args, limit, (page - 1) * limit)).fetchall()
+        return {"items": [dict(row) for row in rows], "total": total, "page": page, "limit": limit}
 
     def delete_records(ids, user):
         # Check the entire selection before deleting anything. A task finishing
@@ -714,9 +811,30 @@ def create_app(data_dir, static_dir=None):
     @app.get("/api/jobs/{jid}")
     async def job_detail(jid: str, request: Request):
         user = auth(request)
-        job = get_job(jid, user)
+        job = public_job(get_job(jid, user), user)
         job["samples"] = store.rows("SELECT * FROM samples WHERE job_id=? ORDER BY id", (jid,))
+        if not job["content_visible"]:
+            for sample in job["samples"]:
+                for field in ("prompt", "response", "reasoning", "error", "request_id"):
+                    sample.pop(field, None)
         return job
+
+    @app.post("/api/jobs/{jid}/rerun")
+    async def rerun_job(jid: str, request: Request):
+        user = auth(request, write=True)
+        job = get_job(jid, user)
+        endpoint = store.endpoint(job["endpoint_id"], secret=True)
+        if (not endpoint or job["temporary"] or job["status"] in ACTIVE or
+                job["endpoint_revision"] != endpoint["revision"] or job["content_owner_id"] not in (None, user["id"])):
+            raise HTTPException(409, "这条记录的原配置无法复测，请重新发起测试")
+        config = json.loads(job["config"])
+        if config.get("quality_version", QUALITY_VERSION) != QUALITY_VERSION or config.get("prompt_version", "scenarios-v3") != "scenarios-v3":
+            raise HTTPException(409, "内置测试题已更新，请重新发起测试")
+        config["share_content"] = job["content_owner_id"] is None
+        payload = {**config, "max_tokens": config.get("max_tokens") or 8192}
+        if config["scenario"] == "quality":
+            payload["scenario"] = "chat"
+        return start_job(RunInput.model_validate(payload), user["username"], user=user, saved_config=config)
 
     @app.delete("/api/jobs/{jid}")
     async def delete_job(jid: str, request: Request):
@@ -928,7 +1046,7 @@ def create_app(data_dir, static_dir=None):
     async def backup(request: Request):
         auth(request, admin=True, write=True)
         folder = store.backup()
-        return {"ok": True, "folder": "data/backups/" + folder.name, "message": "包含数据库及凭证密钥，请将备份文件夹作为敏感资料保管。"}
+        return {"ok": True, "folder": str(folder), "message": "包含数据库及凭证密钥，请将备份文件夹作为敏感资料保管。"}
 
     @app.post("/api/cleanup")
     async def cleanup(request: Request):
@@ -959,6 +1077,7 @@ def create_app(data_dir, static_dir=None):
             db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
             # SQLite may reuse a deleted user's integer ID. Orphan private history first.
             db.execute("UPDATE jobs SET private_owner_id=-ABS(private_owner_id) WHERE private_owner_id=?", (uid,))
+            db.execute("UPDATE jobs SET content_owner_id=-ABS(content_owner_id) WHERE content_owner_id=?", (uid,))
             db.execute("DELETE FROM temporary_budget WHERE user_id=?", (uid,))
             db.execute("DELETE FROM users WHERE id=?", (uid,))
         return {"ok": True}

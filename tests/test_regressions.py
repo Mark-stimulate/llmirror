@@ -85,6 +85,34 @@ class EndpointTests(unittest.TestCase):
         self.assertGreater(snapshot["endpoints"][0]["next_run"], time.time())
         self.assertEqual(self.request("GET", "/api/inspections")["summary"]["count"], 0)
 
+    def test_connection_check_and_searchable_report(self):
+        endpoint = self.endpoint("search-me")
+        verified = self.request("POST", "/api/endpoints/check", base_url=endpoint["base_url"], model=endpoint["model"])
+        self.assertTrue(verified["ok"])
+        self.assertTrue(verified["streaming"])
+        job = self.job(endpoint["id"])
+        matching = self.request("GET", "/api/job-history?q=search-me&status=completed&limit=1")
+        self.assertEqual([item["id"] for item in matching["items"]], [job["id"]])
+        rerun = self.request("POST", "/api/jobs/" + job["id"] + "/rerun")
+        self.assertNotEqual(job["id"], rerun["id"])
+        self.assertEqual(json.loads(job["config"]), json.loads(rerun["config"]))
+
+    def test_reports_can_share_metrics_without_original_text(self):
+        endpoint = self.endpoint("private-content")
+        job = self.request("POST", "/api/jobs", endpoint_id=endpoint["id"], suite="custom",
+                           profile="custom", prompt="只给创建者看", share_content=False, count=1)
+        job = self.wait_for(lambda: self.request("GET", "/api/jobs/" + job["id"]),
+                            lambda result: result["status"] == "completed")
+        self.assertIn("只给创建者看", job["samples"][0]["prompt"])
+        self.request("POST", "/api/users", username="viewer", password="test-password", role="viewer")
+        viewer = self.request("POST", "/api/auth/login", username="viewer", password="test-password")
+        self.client.headers["X-CSRF-Token"] = viewer["csrf"]
+        restricted = self.request("GET", "/api/jobs/" + job["id"])
+        self.assertFalse(restricted["content_visible"])
+        self.assertEqual(restricted["samples"][0]["status"], "ok")
+        self.assertNotIn("只给创建者看", json.dumps(restricted, ensure_ascii=False))
+        self.assertNotIn("prompt", restricted["samples"][0])
+
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
     async def test_anonymous_request_omits_authorization(self):

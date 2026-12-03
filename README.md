@@ -25,8 +25,8 @@ cd llmirror
 | Linux | 运行 `bash start.sh`，需要 Python 的 venv 和 pip |
 
 1. 在部署机器上打开 `http://127.0.0.1:8765`，创建管理员账号。远程 Linux 可以先用 SSH 端口转发访问部署机器的本地端口。
-2. 到「接口管理」填写 OpenAI 兼容接口的 Base URL、模型 ID 和 API Key。
-3. 从「发起测试」运行快速测试，查看「测试记录」。需要持续监测时，再为相应模型配置定时巡检。
+2. 添加第一个接口，填写 OpenAI 兼容接口的 Base URL 和模型 ID。API Key 按接口要求填写。可以读取模型列表，也可以直接填写模型 ID。
+3. 选择「验证连接」检查流式输出，或选择「保存并跑一次」直接进入测试报告。需要持续监测时，再为相应模型配置定时巡检。
 
 Windows 可执行文件的构建步骤见 [构建说明](tools/BUILD.md)。如需管理 Windows 后台服务，可使用仓库内的 PowerShell 脚本和服务配置，另行准备 WinSW 2.12.0 并命名为 `llmirror-service.exe`，与 `llmirror.exe` 放在同一目录。
 
@@ -45,6 +45,8 @@ Windows 可执行文件的构建步骤见 [构建说明](tools/BUILD.md)。如�
 首次运行会生成 `server.json` 和 `data/`。升级时停止服务并保留这两项。迁移时要一同保留数据库和 `vault.key`。公网访问应通过配置妥当的 HTTPS 反向代理。
 
 Windows 可用 `start.bat --backup` 备份，Linux 可用 `bash start.sh --backup`。排查问题时，请在 GitHub Issues 中提供版本、复现步骤和脱敏日志。
+
+如果启动时指定了 `--data-dir`，备份与重置密码也要指向同一数据目录。重置密码前先停止运行实例，再运行 `start.bat --reset-password` 或 `bash start.sh --reset-password`。
 
 ## 自动发布
 
