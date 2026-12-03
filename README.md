@@ -52,6 +52,16 @@ Windows 可用 `start.bat --backup` 备份，Linux 可用 `bash start.sh --backu
 
 如果启动时指定了 `--data-dir`，备份与重置密码也要指向同一数据目录。重置密码前先停止运行实例，再运行 `start.bat --reset-password` 或 `bash start.sh --reset-password`。
 
+## 开发检查
+
+在项目根目录安装 Python 依赖并运行回归测试。GitHub Actions 在 Windows 和 Linux 上运行同一组测试，并用 Node.js 对前端脚本做语法检查。
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+node --check static/app.js
+```
+
 ## 自动发布
 
 推送与 `app.py` 中版本一致的标签（例如 `v1.2.3`），GitHub Actions 会自动构建并发布 Windows x64 ZIP、Linux TAR.GZ 与 SHA-256 校验文件。Windows 包内含可执行程序，Linux 使用 Python 3.11+ 运行。可在 Actions 中手动运行 **Build and release** 生成构建产物。
